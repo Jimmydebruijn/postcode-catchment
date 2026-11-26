@@ -2222,7 +2222,6 @@ if st.session_state.analyse_klaar and st.session_state.get("_pdf_data"):
                 )
             st.session_state.vergelijkbaar_resultaten = _resultaten
             st.session_state.vergelijkbaar_kaart = True
-            st.rerun()
 
         if st.session_state.get("vergelijkbaar_resultaten"):
             _res = st.session_state.vergelijkbaar_resultaten
