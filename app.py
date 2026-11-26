@@ -590,6 +590,7 @@ for k, v in [
     ("gebied", None), ("gevonden_pcs", []),
     ("kaart_center", [52.15, 5.30]), ("kaart_zoom", 8),
     ("gebied_label", ""), ("analyse_klaar", False),
+    ("vergelijkbaar_resultaten", None), ("vergelijkbaar_kaart", False),
 ]:
     if k not in st.session_state:
         st.session_state[k] = v
@@ -691,6 +692,119 @@ def get_hk_data(pc_key, periode_key, gb_totaal, gsl_key, hk_map):
         if titel in HK_GEWENST:
             result[HK_GEWENST[titel]] = row.get("Bevolking_1") or 0
     return result
+
+# ── Vergelijkbare postcodegebieden ───────────────────────────────────────────
+
+def _haal_pc4_profiel(pc, pc_key_map, periode_key, geslacht_key, leeftijd_keys, leeftijd_map,
+                      hh_pc_map, hh_per_key, hh_map_meta, hk_pc_map, hk_per_key, gb_totaal, gsl_key, hk_map_meta):
+    """Haal demografisch profiel voor één PC4 op. Geeft dict met 7 kenmerken.
+    De onderliggende CBS-functies zijn al gecached via @st.cache_data."""
+    try:
+        lft_key = pc_key_map.get(pc)
+        verd = get_leeftijd_verd(lft_key, periode_key, geslacht_key, leeftijd_keys, leeftijd_map) if lft_key else {}
+        hh_key = hh_pc_map.get(pc)
+        hh = get_hh_data(hh_key, hh_per_key, hh_map_meta) if hh_key else {}
+        hk_key = hk_pc_map.get(pc)
+        hk = get_hk_data(hk_key, hk_per_key, gb_totaal, gsl_key, hk_map_meta) if hk_key else {}
+        if not verd:
+            return None
+        tot = sum(verd.values()) or 1
+        oud_keys  = ["65-70","70-75","75-80","80-85","85-90","90+"]
+        jong_keys = ["0-5","5-10","10-15","15-20","20-25"]
+        gem_lft = sum(verd.get(k,0) * GEWICHTEN.get(k,0) for k in LABELS_VOLGORDE) / tot
+        pct_65  = sum(verd.get(k,0) for k in oud_keys)  / tot * 100
+        pct_jong = sum(verd.get(k,0) for k in jong_keys) / tot * 100
+        tot_hh = hh.get("__totaal",1) or 1
+        gem_grootte = hh.get("__grootte", 2.2)
+        pct_alone = hh.get("Alleenstaand",0) / tot_hh * 100
+        pct_gezin = hh.get("Gezin met kinderen",0) / tot_hh * 100
+        tot_hk = hk.get("Totaal",1) or 1
+        pct_nl = hk.get("Nederland",0) / tot_hk * 100 if tot_hk > 0 else 0
+        return {
+            "gem_lft": gem_lft,
+            "pct_65plus": pct_65,
+            "pct_jong": pct_jong,
+            "gem_grootte": gem_grootte,
+            "pct_alone": pct_alone,
+            "pct_gezin": pct_gezin,
+            "pct_nl_hk": pct_nl,
+            "inwoners": int(tot),
+        }
+    except Exception:
+        return None
+
+
+def _dichtstbijzijnde_winkel(lat, lon, winkels):
+    """Geeft afstand (km) + winkelinfo tot dichtstbijzijnde winkel in de lijst."""
+    best_d, best_w = float("inf"), None
+    for w in winkels:
+        d = haversine(lat, lon, w["lat"], w["lon"]) / 1000
+        if d < best_d:
+            best_d, best_w = d, w
+    if best_w is None:
+        return None, None
+    return round(best_d, 1), best_w
+
+
+def _zoek_vergelijkbare_gebieden(profiel, pc4_centroids, pc_key_map, periode_key,
+                                  geslacht_key, leeftijd_keys, leeftijd_map,
+                                  hh_pc_map, hh_per_key, hh_map_meta,
+                                  hk_pc_map, hk_per_key, gb_totaal, gsl_key, hk_map_meta,
+                                  eigen_pcs, top_n=20):
+    """
+    Vergelijk 'profiel' (dict met 7 kenmerken van het catchment) met alle bekende PC4s.
+    Geeft top_n meest vergelijkbare postcodes terug (exclusief eigen pcs).
+    Enkel PC4s met bestaande CBS data worden meegenomen.
+    """
+    # Wegingen per kenmerk (hogere waarde = groter belang bij vergelijking)
+    WEGINGEN = {
+        "gem_lft":   2.0,   # Gemiddelde leeftijd — sterkste indicator
+        "pct_65plus": 2.0,  # 65+ aandeel
+        "pct_jong":   1.5,  # Jong aandeel
+        "gem_grootte": 1.0, # Huishoudensgrootte
+        "pct_alone":  1.5,  # Alleenstaanden
+        "pct_gezin":  1.5,  # Gezinnen
+        "pct_nl_hk":  1.0,  # Herkomst NL
+    }
+    # Referentiewaarden voor normalisatie (typische spreiding per kenmerk in NL)
+    SCHAAL = {
+        "gem_lft":    15.0,
+        "pct_65plus": 20.0,
+        "pct_jong":   15.0,
+        "gem_grootte": 1.0,
+        "pct_alone":  30.0,
+        "pct_gezin":  20.0,
+        "pct_nl_hk":  30.0,
+    }
+
+    kandidaten = []
+    # Haal profielen op voor alle bekende PC4s uit de centroïdentabel
+    # die ook in de CBS pc_key_map zitten (hebben dus CBS data)
+    beschikbare_pcs = [
+        pc for pc in pc4_centroids.keys()
+        if pc in pc_key_map and pc not in eigen_pcs
+    ]
+
+    for pc in beschikbare_pcs:
+        lat, lon = pc4_centroids[pc]
+        p = _haal_pc4_profiel(
+            pc, pc_key_map, periode_key, geslacht_key, leeftijd_keys, leeftijd_map,
+            hh_pc_map, hh_per_key, hh_map_meta,
+            hk_pc_map, hk_per_key, gb_totaal, gsl_key, hk_map_meta
+        )
+        if p is None:
+            continue
+
+        # Gewogen Euclidische afstand (genormaliseerd)
+        dist_sq = sum(
+            WEGINGEN[k] * ((profiel.get(k,0) - p.get(k,0)) / SCHAAL[k]) ** 2
+            for k in WEGINGEN
+        )
+        kandidaten.append((math.sqrt(dist_sq), pc, lat, lon, p))
+
+    kandidaten.sort(key=lambda x: x[0])
+    return kandidaten[:top_n]
+
 
 # ── CBS inkomen per postcode ──────────────────────────────────────────────────
 # inkomen wordt direct in tab4 opgehaald
@@ -2060,6 +2174,195 @@ with col_result:
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
                 )
+
+# ── Vergelijkbare postcodegebieden ───────────────────────────────────────────
+if st.session_state.analyse_klaar and st.session_state.get("_pdf_data"):
+    with col_result:
+        st.divider()
+        st.subheader("🔍 Vergelijkbare postcodegebieden")
+        st.caption(
+            "Zoek PC4-gebieden met een vergelijkbaar demografisch profiel "
+            "(leeftijd, huishoudens, herkomst). Handig voor het vinden van "
+            "gebieden met een Kruidvat of Trekpleister om data mee te vergelijken."
+        )
+
+        if st.button("🔍 Zoek vergelijkbare postcodegebieden", type="secondary", use_container_width=True):
+            _d = st.session_state.get("_pdf_data", {})
+            # Bouw referentieprofiel vanuit opgeslagen PDF-data
+            _ref_profiel = {
+                "gem_lft":    _d.get("gem", 38.0),
+                "pct_65plus": _d.get("oud_pct", 20.0),
+                "pct_jong":   _d.get("jong_pct", 29.0),
+                "gem_grootte": _d.get("gem_grootte", 2.2),
+                "pct_alone":  _d.get("pc_alone", 40.0),
+                "pct_gezin":  _d.get("pc_gezin", 30.0),
+                "pct_nl_hk":  _d.get("pct_nl_gebied", 76.0),
+            }
+            _eigen_pcs = set(_d.get("pcs", []))
+
+            with st.spinner("Vergelijkbare gebieden zoeken... (eerste keer: CBS data ophalen per PC4)"):
+                _resultaten = _zoek_vergelijkbare_gebieden(
+                    profiel=_ref_profiel,
+                    pc4_centroids=PC4_CENTROIDS_FILTERED,
+                    pc_key_map=pc_key_map,
+                    periode_key=periode_key,
+                    geslacht_key=geslacht_key,
+                    leeftijd_keys=leeftijd_keys,
+                    leeftijd_map=leeftijd_map,
+                    hh_pc_map=hh_pc_map,
+                    hh_per_key=hh_per_key,
+                    hh_map_meta=hh_map_meta,
+                    hk_pc_map=hk_pc_map,
+                    hk_per_key=hk_per_key,
+                    gb_totaal=gb_totaal,
+                    gsl_key=gsl_key,
+                    hk_map_meta=hk_map_meta,
+                    eigen_pcs=_eigen_pcs,
+                    top_n=20,
+                )
+            st.session_state.vergelijkbaar_resultaten = _resultaten
+            st.session_state.vergelijkbaar_kaart = True
+            st.rerun()
+
+        if st.session_state.get("vergelijkbaar_resultaten"):
+            _res = st.session_state.vergelijkbaar_resultaten
+
+            # Bouw tabel
+            _rijen = []
+            for _score, _pc, _lat, _lon, _p in _res:
+                # Dichtstbijzijnde Kruidvat
+                _dk, _wk = _dichtstbijzijnde_winkel(_lat, _lon, WINKELS_KRUIDVAT)
+                _dt, _wt = _dichtstbijzijnde_winkel(_lat, _lon, WINKELS_TREKPLEISTER)
+                # Plaatsnaam via reverse geocode (gecached via PDOK)
+                try:
+                    _, _plaatsnaam = get_gemeente_code(_lat, _lon)
+                except Exception:
+                    _plaatsnaam = "—"
+
+                # Dichtstbijzijnde Kruidvat info
+                _kv_str = f"{_dk} km" if _dk else "—"
+                if _wk:
+                    _kv_str += f" (#{_wk['s']}, {_wk['c'].title()})"
+                _tp_str = f"{_dt} km" if _dt else "—"
+                if _wt:
+                    _tp_str += f" (#{_wt['s']}, {_wt['c'].title()})"
+
+                _rijen.append({
+                    "PC4": _pc,
+                    "Plaatsnaam": _plaatsnaam or "—",
+                    "Gem. leeftijd": f"{_p.get('gem_lft',0):.1f}",
+                    "65+ (%)": f"{_p.get('pct_65plus',0):.1f}",
+                    "Jong 0-25 (%)": f"{_p.get('pct_jong',0):.1f}",
+                    "Gem. HH grootte": f"{_p.get('gem_grootte',0):.2f}",
+                    "Alleenstaand (%)": f"{_p.get('pct_alone',0):.1f}",
+                    "Gezin (%)": f"{_p.get('pct_gezin',0):.1f}",
+                    "NL herkomst (%)": f"{_p.get('pct_nl_hk',0):.1f}",
+                    "Inwoners": f"{_p.get('inwoners',0):,}".replace(",","."),
+                    "Dichtstbij Kruidvat": _kv_str,
+                    "Dichtstbij Trekpleister": _tp_str,
+                    "Overeenkomst-score": f"{_score:.2f}",
+                })
+
+            _df = pd.DataFrame(_rijen)
+
+            # Referentieregel bovenaan ter vergelijking
+            _d = st.session_state.get("_pdf_data", {})
+            st.markdown("**Jouw catchment gebied (referentie):**")
+            _ref_cols = st.columns(7)
+            _ref_cols[0].metric("Gem. lft", f"{_d.get('gem',0):.1f}")
+            _ref_cols[1].metric("65+", f"{_d.get('oud_pct',0):.1f}%")
+            _ref_cols[2].metric("Jong 0-25", f"{_d.get('jong_pct',0):.1f}%")
+            _ref_cols[3].metric("HH grootte", f"{_d.get('gem_grootte',0):.2f}")
+            _ref_cols[4].metric("Alleenstaand", f"{_d.get('pc_alone',0):.1f}%")
+            _ref_cols[5].metric("Gezin", f"{_d.get('pc_gezin',0):.1f}%")
+            _ref_cols[6].metric("NL herkomst", f"{_d.get('pct_nl_gebied',0):.1f}%")
+
+            st.markdown(f"**Top {len(_res)} vergelijkbare PC4-gebieden:**")
+            st.dataframe(
+                _df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "PC4": st.column_config.TextColumn("PC4", width=60),
+                    "Plaatsnaam": st.column_config.TextColumn("Plaatsnaam", width=120),
+                    "Overeenkomst-score": st.column_config.TextColumn("Score ↑ beter", width=90,
+                        help="Lagere score = meer gelijkend. 0 = identiek."),
+                    "Dichtstbij Kruidvat": st.column_config.TextColumn("Kruidvat", width=200),
+                    "Dichtstbij Trekpleister": st.column_config.TextColumn("Trekpleister", width=180),
+                },
+            )
+
+            st.caption(
+                "Score = gewogen demografische afstand t.o.v. jouw catchment. "
+                "Lager = meer gelijkend. Afstand gemeten van het PC4-centroïd."
+            )
+
+            # Mini-kaart met resultaten en filialen
+            st.markdown("**Locaties op kaart:**")
+            _verg_m = folium.Map(location=[52.3, 5.1], zoom_start=7, tiles="OpenStreetMap")
+
+            # Eigen catchment centrum
+            _g_obj = st.session_state.gebied
+            if _g_obj:
+                _c_lat = _g_obj.get("lat") or (sum(c[1] for c in _g_obj["coords"])/len(_g_obj["coords"]) if _g_obj.get("coords") else 52.1)
+                _c_lon = _g_obj.get("lon") or (sum(c[0] for c in _g_obj["coords"])/len(_g_obj["coords"]) if _g_obj.get("coords") else 5.1)
+                folium.Marker(
+                    location=[_c_lat, _c_lon],
+                    tooltip="Jouw catchment",
+                    icon=folium.Icon(color="red", icon="star"),
+                ).add_to(_verg_m)
+
+            # Vergelijkbare PC4s als blauwe cirkels
+            for _idx, (_score, _pc, _lat, _lon, _p) in enumerate(_res):
+                _dk, _wk = _dichtstbijzijnde_winkel(_lat, _lon, WINKELS_KRUIDVAT)
+                _popup_html = (
+                    f"<b>PC4 {_pc}</b><br>"
+                    f"Gem. lft: {_p.get('gem_lft',0):.1f} jaar<br>"
+                    f"65+: {_p.get('pct_65plus',0):.1f}%<br>"
+                    f"Jong 0-25: {_p.get('pct_jong',0):.1f}%<br>"
+                    f"Alleenstaand: {_p.get('pct_alone',0):.1f}%<br>"
+                    f"Dichtstbij Kruidvat: {_dk} km"
+                    + (f" (#{_wk['s']})" if _wk else "")
+                )
+                folium.CircleMarker(
+                    location=[_lat, _lon],
+                    radius=8,
+                    color="#185FA5",
+                    fill=True,
+                    fill_color="#185FA5",
+                    fill_opacity=0.7,
+                    weight=2,
+                    tooltip=f"PC4 {_pc} | score {_score:.2f}",
+                    popup=folium.Popup(_popup_html, max_width=220),
+                ).add_to(_verg_m)
+
+            # Kruidvat en Trekpleister filialen (kleine stipjes)
+            for _w in WINKELS_KRUIDVAT:
+                folium.CircleMarker(
+                    location=[_w["lat"], _w["lon"]],
+                    radius=4,
+                    color="#c8102e",
+                    fill=True, fill_color="#c8102e",
+                    fill_opacity=0.6, weight=1,
+                    tooltip=f"Kruidvat #{_w['s']} {_w['c'].title()}",
+                ).add_to(_verg_m)
+            for _w in WINKELS_TREKPLEISTER:
+                folium.CircleMarker(
+                    location=[_w["lat"], _w["lon"]],
+                    radius=4,
+                    color="#f07d00",
+                    fill=True, fill_color="#f07d00",
+                    fill_opacity=0.6, weight=1,
+                    tooltip=f"Trekpleister #{_w['s']} {_w['c'].title()}",
+                ).add_to(_verg_m)
+
+            st_folium(_verg_m, height=400, use_container_width=True, returned_objects=[])
+
+            # Reset knop
+            if st.button("🗑️ Resultaten wissen", type="secondary"):
+                st.session_state.vergelijkbaar_resultaten = None
+                st.session_state.vergelijkbaar_kaart = False
+                st.rerun()
 
 st.divider()
 st.caption("Data: CBS StatLine (CC BY 4.0) | Geodata: PDOK | App gebouwd met Streamlit")
